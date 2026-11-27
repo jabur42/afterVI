@@ -576,7 +576,22 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The file and end offset of the last read started (`sort`).
+    last: (usize, u64),
 }
+
+/// `VICTORY_DSTORAGE_SORT=1`: within a lane, of its first [`SORT_WINDOW`]
+/// reads waiting, the next started is the nearest after the last read's end
+/// in the same file (an elevator, as a hard disk's head wants), not the
+/// first submitted. Statuses still land in submission order.
+fn sort() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_SORT").is_some_and(|v| v == "1"))
+}
+
+/// Reads looked at for `sort`; also how often a lane's first read may be
+/// passed over, so it never starves.
+const SORT_WINDOW: usize = 16;
 
 /// A queue's requests in the scheduler.
 struct Lane {
@@ -593,6 +608,8 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Times `sort` passed over the first read.
+    passed: usize,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -634,6 +651,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    last: (0, 0),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -858,14 +876,19 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let at = if sort() && lane.passed < SORT_WINDOW { sorted(&lane.reads, self.last) } else { 0 };
+        let &(seq, Read { request, note }) = lane.reads.get(at)?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        lane.reads.remove(at);
+        lane.passed = if at == 0 { 0 } else { lane.passed + 1 };
+        if request.options & MEMORY_SOURCE == 0 {
+            self.last = (request.source as usize, request.offset + u64::from(request.source_size));
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -942,6 +965,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            passed: 0,
         }
     }
 
@@ -974,6 +998,18 @@ impl Lane {
                 .store(first.unwrap_or(S_OK), Ordering::Release);
         }
     }
+}
+
+/// Where in `reads` the `sort` elevator goes next after `last` (file, end):
+/// the nearest read at or after it in that file, else the first.
+fn sorted(reads: &VecDeque<(u64, Read)>, (file, end): (usize, u64)) -> usize {
+    reads
+        .iter()
+        .take(SORT_WINDOW)
+        .enumerate()
+        .filter(|(_, (_, r))| r.request.options & MEMORY_SOURCE == 0 && r.request.source as usize == file && r.request.offset >= end)
+        .min_by_key(|(_, (_, r))| r.request.offset)
+        .map_or(0, |(i, _)| i)
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
@@ -1809,10 +1845,24 @@ pub(super) mod block_cache {
     /// Bytes the cache holds, all files.
     static USED: AtomicU64 = AtomicU64::new(0);
 
+    /// `VICTORY_DSTORAGE_CACHE_ONCE=1`: a block another worker is reading from
+    /// the source is waited for, not read again. Without it two workers that
+    /// miss the same block both read it and both keep it (a cache found 3.3 of
+    /// 16 GB in such twins, full, so it stopped filling). With it, the slots
+    /// no block points to (those twins) are filled first.
+    fn once() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_CACHE_ONCE").is_some_and(|v| v == "1"))
+    }
+
     struct Index {
         slots: HashMap<u64, u32>,
         next: u32,
         file: std::fs::File,
+        /// Blocks a worker is reading from the source (`once`).
+        reading: BTreeSet<u64>,
+        /// Slots below `next` no block points to, filled before `next` (`once`).
+        free: Vec<u32>,
     }
 
     /// One title file's blocks: `<key>.blk` holds them in slots, `<key>.idx`
@@ -1820,7 +1870,19 @@ pub(super) mod block_cache {
     pub(super) struct BlockCache {
         data: std::fs::File,
         index: Mutex<Index>,
+        /// A block left `Index::reading`.
+        read: Condvar,
         len: u64,
+    }
+
+    /// Takes a block out of `Index::reading` however its read ends.
+    struct Reading<'a>(&'a BlockCache, u64);
+
+    impl Drop for Reading<'_> {
+        fn drop(&mut self) {
+            self.0.index.lock().unwrap_or_else(|e| e.into_inner()).reading.remove(&self.1);
+            self.0.read.notify_all();
+        }
     }
 
     /// FNV-1a: stable between builds, so a cache outlives them.
@@ -1852,10 +1914,16 @@ pub(super) mod block_cache {
                 }
             }
             let next = slots.values().max().map_or(0, |s| s + 1);
+            let mut free = Vec::new();
+            if once() {
+                let mut taken = vec![false; next as usize];
+                slots.values().for_each(|&s| taken[s as usize] = true);
+                free = (0..next).filter(|&s| !taken[s as usize]).rev().collect();
+            }
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start((bytes.len() / 12 * 12) as u64)).ok()?;
             USED.fetch_add(next as u64 * BLOCK, Ordering::Relaxed);
-            tracing::info!(name, blocks = slots.len(), "dstorage: block cache opened");
-            Some(BlockCache { data, index: Mutex::new(Index { slots, next, file }), len })
+            tracing::info!(name, blocks = slots.len(), free = free.len(), "dstorage: block cache opened");
+            Some(BlockCache { data, index: Mutex::new(Index { slots, next, file, reading: BTreeSet::new(), free }), read: Condvar::new(), len })
         }
 
         /// Reads at `offset` from the cache, or a whole block from `source`
@@ -1874,7 +1942,21 @@ pub(super) mod block_cache {
             let size = BLOCK.min(self.len - start) as usize;
             let within = (offset - start) as usize;
             let take = out.len().min(size - within);
-            let slot = self.index.lock().unwrap_or_else(|e| e.into_inner()).slots.get(&block).copied();
+            let mut _reading = None;
+            let slot = {
+                let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                if once() {
+                    while index.reading.contains(&block) {
+                        index = self.read.wait(index).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                let slot = index.slots.get(&block).copied();
+                if slot.is_none() && once() {
+                    index.reading.insert(block);
+                    _reading = Some(Reading(self, block));
+                }
+                slot
+            };
             if let Some(slot) = slot
                 && let Ok(n @ 1..) = self.data.seek_read(&mut out[..take], slot as u64 * BLOCK + within as u64)
             {
@@ -1893,7 +1975,7 @@ pub(super) mod block_cache {
             }
             let n = take.min(done - within);
             out[..n].copy_from_slice(&bytes[within..within + n]);
-            if done == size && USED.load(Ordering::Relaxed) + BLOCK <= limit() {
+            if done == size && (once() || USED.load(Ordering::Relaxed) + BLOCK <= limit()) {
                 self.keep(block, &bytes);
             }
             Ok(n)
@@ -1905,10 +1987,16 @@ pub(super) mod block_cache {
                 if index.slots.contains_key(&block) {
                     return;
                 }
-                index.next += 1;
-                index.next - 1
+                if let Some(slot) = index.free.pop() {
+                    slot
+                } else if once() && USED.load(Ordering::Relaxed) + BLOCK > limit() {
+                    return;
+                } else {
+                    USED.fetch_add(BLOCK, Ordering::Relaxed);
+                    index.next += 1;
+                    index.next - 1
+                }
             };
-            USED.fetch_add(BLOCK, Ordering::Relaxed);
             let mut done = 0;
             while done < bytes.len() {
                 match self.data.seek_write(&bytes[done..], slot as u64 * BLOCK + done as u64) {
@@ -2430,6 +2518,7 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            last: (0, 0),
         }
     }
 
@@ -2463,6 +2552,20 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn the_elevator_takes_the_nearest_read_ahead_in_the_same_file() {
+        let file = 0x1000 as *const c_void;
+        let other = 0x2000 as *const c_void;
+        let reads: VecDeque<(u64, Read)> = [(other, 600), (file, 900), (file, 100), (file, 500), (file, 50)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (f, at))| (i as u64, Read { request: request(0, std::ptr::null_mut(), 10, f, at, 10), note: Note::default() }))
+            .collect();
+        assert_eq!(sorted(&reads, (0x1000, 400)), 3, "500 is the nearest at or after 400");
+        assert_eq!(sorted(&reads, (0x1000, 1000)), 0, "none ahead: the first submitted");
+        assert_eq!(sorted(&reads, (0x3000, 0)), 0, "another file: the first submitted");
     }
 
     #[test]
