@@ -359,6 +359,11 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
+    // (`VICTORY_AB=<s>,VICTORY_PIPELINE_WAIT_150`: 150 ms in its phases.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_PIPELINE_WAIT_150") == Some(true) {
+        return Duration::from_millis(150);
+    }
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
@@ -687,6 +692,12 @@ fn spawn_worker(screens_only: bool) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
+                // (`VICTORY_AB=<s>,VICTORY_PIPELINE_WORKERS_6`: workers past the sixth idle in its phases.)
+                #[cfg(feature = "diagnostics")]
+                if !screens_only && slot >= 6 && crate::ab::pick("VICTORY_PIPELINE_WORKERS_6") == Some(true) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 let p = next(screens_only);
                 {
                     // (If the compiler crashes in here this thread never

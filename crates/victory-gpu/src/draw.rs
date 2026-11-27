@@ -2513,6 +2513,12 @@ impl State {
         let asked = *PER_FRAME_MB.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
         });
+        // (`VICTORY_AB=<s>,VICTORY_TEXTURE_STAGE_512`: 512 MB a frame in its phases.)
+        #[cfg(feature = "diagnostics")]
+        let asked = match crate::ab::pick("VICTORY_TEXTURE_STAGE_512") {
+            Some(true) => Some(512),
+            _ => asked,
+        };
         let per_frame = match asked {
             Some(mb) => mb << 20,
             None => {
