@@ -65,7 +65,7 @@ Com `VICTORY_GPU_TIMING` (execução 32), esses ~67 ms se dividem assim:
 | Parte | Tempo por frame |
 |---|---|
 | Comandos do próprio jogo: dispatches, indirect, mesh shaders, cópias | ~48 ms |
-| Trabalho nosso: cópias duplas de depth, comparações por hash das cópias, barreiras | ~20 ms |
+| Trabalho nosso: envio das texturas que o jogo escreveu, comparações por hash das cópias, barreiras | ~20 ms |
 
 Nenhum shader isolado pesa: o comando mais caro leva 1,9 ms, e os seguintes
 levam ~0,9 ms cada. Baixar a escala de render de 0,5 para 0,33 não ajudou
@@ -193,9 +193,10 @@ A meta são 25 a 30 fps, o que pede ~35 ms de placa por frame. Hoje são ~67 ms.
 **Em andamento:**
 
 1. **Cortar os ~20 ms que são nossos na placa.** Primeiro um A/B no build
-   `diag` mede quanto custam as cópias duplas de depth (`list.prelude`, em
-   `host.rs`) e as comparações por hash (`card_before`). Depois, cortar a maior
-   das duas.
+   `diag` mede quanto custam os preludes (`list.prelude`, em `host.rs`: ~14 ms
+   em 67 listas, quase tudo reenvio de texturas escritas pelo jogo; as cópias
+   duplas de depth são só 0 a 11 por frame) e as comparações por hash
+   (`card_before`, ~12 ms em 37 listas). Depois, cortar a maior das duas.
 2. **Shaders do jogo traduzidos (~48 ms).** O fxceless mediu que eles têm ~2,4
    vezes as instruções do original de console. É o maior potencial e o trabalho
    mais incerto.
