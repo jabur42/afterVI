@@ -4925,7 +4925,13 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     if !batch_sync {
-                        self.queue.ExecuteCommandLists(&[Some(cmd.clone())]);
+                        let one = [Some(cmd.clone())];
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(each) = self.stamp_each(&one, |_| spans::SYNC) {
+                            self.queue.ExecuteCommandLists(&each);
+                            return Ok(cmd);
+                        }
+                        self.queue.ExecuteCommandLists(&one);
                     }
                     Ok(cmd)
                 })()
@@ -6152,6 +6158,9 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        // Diagnostics: the kind of each of `lists` (`spans::KINDS`).
+        #[cfg(feature = "diagnostics")]
+        let mut kinds: Vec<u8> = Vec::with_capacity(2 * runs.len());
         let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -6208,8 +6217,12 @@ impl Host {
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
+                #[cfg(feature = "diagnostics")]
+                kinds.push(spans::PRELUDE);
             }
             lists.push(list.list.cast().ok());
+            #[cfg(feature = "diagnostics")]
+            kinds.push(spans::TITLE);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6257,10 +6270,14 @@ impl Host {
         }
         if let Some(sync) = card.as_ref().and_then(|c| c.sync.clone()) {
             lists.insert(0, Some(sync));
+            #[cfg(feature = "diagnostics")]
+            kinds.insert(0, spans::SYNC);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            #[cfg(feature = "diagnostics")]
+            kinds.push(spans::COMPARE);
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6282,6 +6299,8 @@ impl Host {
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
+            kinds.insert(0, spans::OTHER);
+            kinds.push(spans::OTHER);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -6289,10 +6308,16 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists(*submitted) {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
+            {
+                let kind = |j: usize| kinds.get(j).copied().unwrap_or(spans::OTHER);
+                if let Some(each) = self.stamp_each(&lists, kind) {
+                    lists = each;
+                    firsts.iter_mut().for_each(|first| *first = 2 * *first + 1);
+                } else if let Some([front, behind]) = self.span_lists(*submitted) {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
+                }
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
