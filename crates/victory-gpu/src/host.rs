@@ -9632,6 +9632,8 @@ impl Meter {
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
+                let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+                tracing::info!("raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}");
                 crate::tiles::status();
                 {
                     let [queued, due, away, partly, oldest] =
