@@ -241,6 +241,28 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// `VICTORY_WAIT_RESIDENT=textures` (issue #346): only textures are waited
+/// for; buffers are made resident and run on at once. The device losses
+/// [`wait_resident`] answers were faults in new texture blocks.
+fn buffers_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "textures"))
+}
+
+/// [`not_resident`] for a buffer.
+fn buffer_flags() -> D3D12_HEAP_FLAGS {
+    if buffers_wait() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// [`resident`] then, if `map`, [`mapped`], for a buffer made with [`buffer_flags`].
+fn buffer_ready(device: &ID3D12Device, buffer: &ID3D12Resource, map: bool) -> windows::core::Result<()> {
+    if !buffers_wait() {
+        return Ok(());
+    }
+    resident(device, buffer)?;
+    if map { mapped(device) } else { Ok(()) }
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -9164,7 +9186,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    buffer_flags(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -9172,7 +9194,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    buffer_ready(&self.device, b, false)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10144,7 +10166,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    buffer_flags(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10152,8 +10174,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    buffer_ready(&self.device, b, true)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10233,7 +10254,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    buffer_flags(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10241,8 +10262,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    buffer_ready(&self.device, b, true)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10283,7 +10303,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                buffer_flags(),
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -10294,7 +10314,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| buffer_ready(&self.device, b, true)));
         match made {
             Ok(()) => buffer,
             Err(e) => {
