@@ -65,6 +65,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Table UAV entries (slot, dword offset) the code stores to or does
+    /// atomics on; None: not known, any may be.
+    pub written: Option<Vec<(u8, u32)>>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -314,6 +317,10 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Table UAV entries stores and atomics go through (`mark_written`).
+    written: Vec<(u8, u32)>,
+    /// A store or atomic through a descriptor not pinned to one entry.
+    written_unknown: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2094,6 +2101,8 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            written: Vec::new(),
+            written_unknown: false,
             src0: None,
             console_lanes,
             split_lds,
@@ -2856,7 +2865,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let written = (!self.written_unknown).then(|| std::mem::take(&mut self.written));
         Ok(Lowered {
+            written,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -7824,6 +7835,30 @@ impl<'a> Lower<'a> {
         (kind == Some(ResourceType::Uav)).then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
+    /// Notes the table UAV entry a store or atomic goes through; one that
+    /// is not a single fixed entry makes every entry possibly written.
+    fn mark_written(&mut self, src: &Source) {
+        for leaf in src.leaves() {
+            let fixed = match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
+                    self.scalar.get(load).is_some_and(|a| a.dynamic.is_none())
+                }
+                // A root descriptor: the host declares root UAVs whole.
+                Source::Built { .. } => continue,
+                _ => false,
+            };
+            match self.used_kind(leaf) {
+                Some(u) if fixed && u.root == RootType::Table && u.kind == ResourceType::Uav => {
+                    let e = (u.slot, u.table_offset_dwords);
+                    if !self.written.contains(&e) {
+                        self.written.push(e);
+                    }
+                }
+                _ => self.written_unknown = true,
+            }
+        }
+    }
+
     /// The used-resource entry a descriptor loaded from a table falls in.
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
@@ -11454,6 +11489,9 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        if store || name.starts_with("image_atomic_") {
+            self.mark_written(src);
+        }
         let uav = store
             || self
                 .used_kind(src)
@@ -12334,6 +12372,9 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked buffer")?;
+        if store || atomic.is_some() {
+            self.mark_written(src);
+        }
         let used = self.used_kind(src);
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {

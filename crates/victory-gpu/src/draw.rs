@@ -38,13 +38,23 @@ struct TableGroup {
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
+    // Per entry: whether the shader's code may store through it.
+    written: Vec<bool>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    /// `written`: the table UAV entries (slot, dword offset) the shader's
+    /// code stores to, `None` if not known.
+    pub(crate) fn new(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        written: Option<&[(u8, u32)]>,
+    ) -> Self {
+        // Views picked by index are not entries: any may be written then.
+        let written = written.filter(|_| written_views() && indexed.is_empty());
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -60,6 +70,7 @@ impl TablePlan {
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
+                written: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
@@ -77,6 +88,10 @@ impl TablePlan {
             group
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
+            // By descriptor: two declarations may share one.
+            group.written.push(u.kind != ResourceType::Uav || written.is_none_or(|w| {
+                w.iter().any(|&(s, o)| s == u.slot && o / 8 == u.table_offset_dwords / 8)
+            }));
             group.entries.push(u);
         }
         for group in &mut groups {
@@ -94,6 +109,14 @@ impl TableGroup {
             .binary_search_by_key(&descriptor, |item| item.0)
             .ok()?;
         Some(&self.entries[self.by_descriptor[i].1])
+    }
+
+    /// Whether the shader may store through descriptor `descriptor`; true
+    /// for one that is no entry.
+    fn entry_written(&self, descriptor: u32) -> bool {
+        self.by_descriptor
+            .binary_search_by_key(&descriptor, |item| item.0)
+            .map_or(true, |i| self.written[self.by_descriptor[i].1])
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
@@ -272,6 +295,15 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 fn write_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// Whether a table UAV the shader's code never stores to (the translator's
+/// `written`) is left out of the ranges declared written, like
+/// [`write_skip`] per view: run 35 compared ~40k 64 KiB pieces a frame and
+/// fetched ~2%. Off by default; `VICTORY_WRITTEN_VIEWS=1` turns it on.
+fn written_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITTEN_VIEWS").is_some_and(|v| v == "1"))
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -2208,7 +2240,7 @@ impl State {
                         {
                             let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
-                            readable(list, sampled.kind, &view);
+                            readable(list, sampled.kind, &view, true);
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
                             if !was_staged {
                                 crate::texture::unstage(resource);
@@ -2929,7 +2961,7 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view);
+                readable(list, sampled.kind, view, true);
                 crate::texture::PICKING.set(None);
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
@@ -3654,7 +3686,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, may_write: bool, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3666,7 +3698,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            readable(list, u.kind, &view, may_write);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3712,7 +3744,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], group.written[e], compute);
             }
         }
         let mut made = Few::default();
@@ -3787,10 +3819,10 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for (u, &may_write) in entries.iter().zip(&group.written).filter(|(u, _)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        readable(list, u.kind, &view, may_write);
                     }
                 }
                 for k in selected {
@@ -3801,7 +3833,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        readable(list, kind, &view, true);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -3874,7 +3906,7 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            readable(list, kind, &view, group.entry_written(k));
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -3928,7 +3960,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable(list, kind, &view, group.entry_written(k));
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4665,7 +4697,8 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+/// `may_write`: false for a UAV the shader's code never stores to.
+fn readable(list: &HostList, kind: ResourceType, view: &View, may_write: bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4676,7 +4709,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            if (STORES.get() || !write_skip()) && may_write {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 shadow.gpu_writes(list, address, len);

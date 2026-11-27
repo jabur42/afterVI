@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -370,6 +370,14 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // 0: not known; else 1, the count, then (slot, dword offset) pairs.
+    word(&mut out, u32::from(s.written.is_some()));
+    let written = s.written.as_deref().unwrap_or_default();
+    word(&mut out, written.len() as u32);
+    for &(slot, offset) in written {
+        word(&mut out, u32::from(slot));
+        word(&mut out, offset);
+    }
     out
 }
 
@@ -440,6 +448,13 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let known = r.word()? != 0;
+    let n = r.word()? as usize;
+    let mut written = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        written.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let written = known.then_some(written);
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -451,6 +466,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        written,
         },
         made_by,
     ))
@@ -487,6 +503,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            written: Some(vec![(1, 8)]),
         }
     }
 

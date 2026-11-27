@@ -73,6 +73,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        written: lowered.written,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -368,4 +369,11 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
+}
+
+#[test]
+fn only_the_stored_view_is_written() {
+    // Reads the structured buffer at entry 0, stores to the raw UAV at dword 16.
+    let shader = build(&[TABLE, COUNT, STORE].concat(), (4, 16)).expect("translates");
+    assert_eq!(shader.written, Some(vec![(0, 16)]));
 }
