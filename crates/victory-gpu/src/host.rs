@@ -4773,7 +4773,13 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let sync_list: Option<ID3D12CommandList> = Some(list.cast()?);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(each) = self.stamp_each(std::slice::from_ref(&sync_list), |_| spans::SYNC) {
+                        self.queue.ExecuteCommandLists(&each);
+                        return Ok(());
+                    }
+                    self.queue.ExecuteCommandLists(&[sync_list]);
                     Ok(())
                 })()
             };
@@ -6140,10 +6146,16 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
+            {
+                let kind = |j: usize| marks.iter().rev().find(|m| m.0 <= j).map_or(4, |m| spans::kind(m.1));
+                if let Some(each) = self.stamp_each(&lists, kind) {
+                    lists = each;
+                    firsts.iter_mut().for_each(|first| *first = 2 * *first + 1);
+                } else if let Some([front, behind]) = self.span_lists() {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
+                }
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
