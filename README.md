@@ -1,3 +1,94 @@
+# afterVI
+
+Um fork do [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+ajustado para um PC comum de 2019 com 8 GB de vídeo e 24 GB de RAM.
+VIctory é uma camada de compatibilidade que roda um título de Xbox Series no
+Windows, a partir de arquivos que o próprio usuário fornece.
+
+**Este repositório não contém arquivos, código ou assets do jogo.** Você precisa
+da sua própria cópia. O projeto não tem relação com a desenvolvedora nem com a
+publicadora do jogo, nem é endossado por elas.
+
+## Resultado (2026-11-28)
+
+**16,4 fps de mediana, e 16,9 fps no gameplay.** A release oficial do
+VIctory-NVIDIA (v2026.11.28.01) rodava a 14,2 fps no mesmo PC e no mesmo trecho.
+
+A máquina:
+
+- Windows 11
+- Ryzen 7 3700X
+- GeForce RTX 2070 8 GB, sem Resizable BAR
+- 24 GB de RAM (a base pede 32)
+- Jogo num HD SATA, com o cache de blocos num NVMe
+
+Cada teste foi medido do início da cutscene de abertura até o primeiro trecho
+jogável. A mediana é a contagem da própria camada, sem os primeiros minutos de
+aquecimento.
+
+| Teste | O que mudou | Mediana |
+|---|---|---|
+| base | release v2026.11.28.01 | 14,2 fps |
+| 5 | cache de blocos no SSD, `SOFT_VIEWS=copies` (acaba com os personagens de baixa resolução), DLSS preset K | 14,6 fps, e o pior décimo foi de 9,9 para 13,1 |
+| 7 | PRs abertos #1179 (sem texturas pretas e verdes em placas de 8 GB), #1157 e #1134 (menos travas na CPU) | 13,3 fps, com as texturas carregando de verdade |
+| 8 | `SUBMIT_FRAMES=2`: um quadro a mais em voo | 13,4 fps, e o melhor décimo foi de 15,2 para 17,6 |
+| 10 | PR aberto #1137 com `CARD_STEPS_JOIN=4096`, DLSS balanced | 14,4 fps |
+| 11 | **correção deste fork** (abaixo) | **16,4 fps (16,9 no gameplay)** |
+
+### A correção deste fork
+
+Em cada quadro, a camada confere milhares de cópias de memória para ver se a
+CPU escreveu algo novo nelas. Na maioria das vezes, nada mudou. Antes, cada
+uma dessas cópias ia para uma thread separada, com uma trava e uma tarefa
+própria. Agora, as cópias que comprovadamente não têm nada novo são
+descartadas em blocos de 256, antes de qualquer thread
+(`without_known_nothing` em `crates/victory-gpu/src/host.rs`).
+
+No teste 11, foram descartadas 5.981 de 6.997 cópias por quadro. A thread que
+envia os comandos para a placa caiu de 63,9 para 52,5 ms por quadro.
+
+### O que segura o quadro agora: a placa
+
+O teste 12 mediu o tempo da placa entre cada lista de comandos
+(`VICTORY_CARD_SPANS=2`, só no build de diagnóstico). No gameplay, a placa
+trabalha uns 65,5 ms por quadro:
+
+| Parte | ms por quadro |
+|---|---|
+| Comandos do próprio jogo | 62,0 |
+| Sincronização de cópias (nossa) | 1,9 |
+| Comparações (nossas) | 1,1 |
+| Preparação (nossa) | 0,4 |
+
+A parte da camada é cerca de 5%. Na versão antiga deste fork, eram uns 14 ms.
+A CPU fica uns 20 ms por quadro esperando a placa, então mexer mais no envio
+de comandos quase não muda o fps. O próximo ganho tem que tirar trabalho da placa: um modo de DLSS
+mais leve, ou shaders traduzidos que tenham ficado mais pesados que os
+originais.
+
+## Como rodar
+
+1. Baixe `victory.exe` e `afterVI-play.cmd` da
+   [última release](https://github.com/jabur42/afterVI/releases/latest).
+2. Coloque os dois na pasta do **seu próprio dump** da build v1.0.2.1 do
+   Xbox Series, ao lado de `game_scarlett_master.exe`.
+3. Na primeira vez, rode `afterVI-play.cmd --preload`. Ele traduz e guarda
+   todos os shaders antes de o jogo abrir. Aqui isso levou 26 minutos.
+4. Nas vezes seguintes, basta dar dois cliques em `afterVI-play.cmd`.
+
+O `.cmd` passa as configurações do teste 11 com `--set`. O que você salvou no
+menu F1 (`victory-settings.txt`) fica como está. O cache de blocos vai para
+`C:\victory-blockcache`, com até 20 GB. Troque o caminho no `.cmd` se quiser
+outro SSD.
+
+Configurações, saves, shaders e logs ficam em `%LOCALAPPDATA%\victory`, como na
+base.
+
+---
+
+O texto abaixo é o README da base, o VIctory-NVIDIA. Os links de release dele
+apontam para a base, não para este fork.
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
